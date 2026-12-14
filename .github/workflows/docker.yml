@@ -69,6 +69,30 @@ jobs:
 
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
+      # The image is only useful if Chromium actually launches inside it, which
+      # is exactly what a cross-platform build can break. /health answers 503
+      # until a browser can be started, so this is the real check.
+      - name: Smoke-test the image
+        if: ${{ contains(inputs.platforms || 'linux/amd64,linux/arm64', 'linux/amd64') }}
+        run: |
+          docker build -t md2pdf-smoke --load .
+          container=$(docker run -d -p 127.0.0.1::18509 md2pdf-smoke)
+          trap 'docker logs "$container"; docker rm -f "$container"' EXIT
+          port=$(docker port "$container" 18509/tcp)
+          url="http://${port}"
+          for ((attempt = 1; attempt <= 30; attempt++)); do
+            if curl -fsS "$url/health" >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          curl -fsS "$url/health"
+          pdf=$(mktemp)
+          trap 'rm -f "$pdf"; docker logs "$container"; docker rm -f "$container"' EXIT
+          curl -fsS -X POST "$url/pdf" \
+            -H 'Content-Type: application/json' \
+            -d '{"html":"<h1>Propouštěcí zpráva</h1>","options":{"theme":"plain"}}' \
+            -o "$pdf"
+          head -c 5 "$pdf" | grep -q '%PDF-' || { echo "not a PDF"; exit 1; }
+
       - uses: docker/login-action@v3
         # Empty on a tag push, and an empty string is falsey — a release tag
         # would otherwise build and publish nothing.
@@ -86,25 +110,3 @@ jobs:
           tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      # The image is only useful if Chromium actually launches inside it, which
-      # is exactly what a cross-platform build can break. /health answers 503
-      # until a browser can be started, so this is the real check.
-      - name: Smoke-test the image
-        if: ${{ contains(inputs.platforms || 'linux/amd64,linux/arm64', 'linux/amd64') }}
-        run: |
-          docker build -t md2pdf-smoke --load .
-          docker run -d --name md2pdf-smoke -p 18509:18509 md2pdf-smoke
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:18509/health >/dev/null 2>&1; then ok=1; break; fi
-            sleep 2
-          done
-          curl -sS http://127.0.0.1:18509/health
-          curl -sS -X POST http://127.0.0.1:18509/pdf \
-            -H 'Content-Type: application/json' \
-            -d '{"html":"<h1>Propouštěcí zpráva</h1>","options":{"theme":"plain"}}' \
-            -o /tmp/smoke.pdf
-          head -c 5 /tmp/smoke.pdf | grep -q '%PDF-' || { echo "not a PDF"; exit 1; }
-          docker logs md2pdf-smoke
-          docker rm -f md2pdf-smoke
-          [ "${ok:-0}" = "1" ] || exit 1
